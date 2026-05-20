@@ -253,9 +253,7 @@ class MP_AC_Field {
             return;
         }
 
-        $options = get_option( 'mepr_activecampaign_options', [] );
-        $api_url = trailingslashit( $options['api_url'] ?? '' );
-        $api_key = $options['api_key'] ?? '';
+        [ $api_url, $api_key ] = MP_AC_Settings::get_ac_credentials();
 
         if ( empty( $api_url ) || empty( $api_key ) ) {
             error_log( 'MP AC Fields: AC credentials missing.' );
