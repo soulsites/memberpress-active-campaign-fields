@@ -1,0 +1,120 @@
+/* MP AC Custom Fields – admin styles */
+
+#mp-ac-wrap {
+    max-width: 860px;
+}
+
+/* Empty state */
+.mp-ac-empty-msg {
+    color: #666;
+    font-style: italic;
+    margin: 8px 0 16px;
+}
+
+/* Card */
+.mp-ac-card {
+    background: #fff;
+    border: 1px solid #c3c4c7;
+    border-radius: 3px;
+    margin-bottom: 12px;
+    box-shadow: 0 1px 1px rgba(0,0,0,.04);
+}
+
+.mp-ac-card-header {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    background: #f6f7f7;
+    border-bottom: 1px solid #c3c4c7;
+    border-radius: 3px 3px 0 0;
+    cursor: default;
+}
+
+.mp-ac-card-title {
+    font-weight: 600;
+    font-size: 13px;
+}
+
+.mp-ac-card-actions {
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.mp-ac-card-actions .button-link {
+    padding: 2px;
+    color: #787c82;
+    text-decoration: none;
+    border: none;
+    background: none;
+    cursor: pointer;
+    line-height: 1;
+}
+.mp-ac-card-actions .button-link:hover { color: #1d2327; }
+.mp-ac-remove-btn:hover { color: #d63638 !important; }
+
+/* Body */
+.mp-ac-card-body {
+    padding: 16px 18px;
+}
+
+.mp-ac-row {
+    margin-bottom: 14px;
+}
+.mp-ac-row:last-child { margin-bottom: 0; }
+
+.mp-ac-row > label:first-child {
+    display: block;
+    font-weight: 600;
+    margin-bottom: 5px;
+}
+.mp-ac-row-inline > label {
+    font-weight: normal !important;
+}
+
+/* Hint text */
+.mp-ac-hint {
+    font-weight: normal;
+    font-size: 11px;
+    color: #787c82;
+    display: block;
+    margin-top: 2px;
+}
+
+/* Membership checkboxes */
+.mp-ac-checkbox-grid {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px 20px;
+    margin-top: 4px;
+}
+
+.mp-ac-cb-label {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    font-weight: normal;
+    cursor: pointer;
+    font-size: 13px;
+}
+.mp-ac-cb-label input[type="checkbox"] {
+    margin: 0;
+}
+
+.mp-ac-id {
+    color: #787c82;
+    font-size: 11px;
+}
+
+/* Add button */
+#mp-ac-add-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+}
+
+/* Submit row */
+#mp-ac-submit-row {
+    padding-top: 4px;
+}

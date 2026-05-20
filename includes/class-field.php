@@ -1,132 +1,173 @@
 <?php
 defined( 'ABSPATH' ) || exit;
 
-class MP_AC_Due_Date_Field {
+class MP_AC_Field {
 
-    const FIELD_KEY    = 'mp_due_date';
-    const META_KEY     = '_mp_due_date';
-    const NONCE_ACTION = 'mp_due_date_nonce';
+    const NONCE_ACTION = 'mp_ac_checkout';
+
+    /** Tracks which config indices have already been rendered this request. */
+    private array $rendered = [];
 
     public function __construct() {
         /*
-         * MemberPress passes the MeprProduct object as the first argument to
-         * both hooks. Accepting it directly is more reliable than inferring
-         * the membership ID from the global $post or $_POST.
+         * MemberPress fires 'mepr_before_submit_button' just before the submit
+         * button with the MeprProduct as first argument. The MemberPress AC
+         * extension uses the same hook — if the AC opt-in checkbox appears in
+         * the form, this hook is confirmed working.
          *
-         * mepr_before_submit_button  → fires just before the checkout button
-         * mepr_after_payment_fields  → fires after the payment block (fallback)
-         *
-         * We use priority 10 and deduplicate rendering via a flag so the field
-         * never appears twice when both hooks fire on the same page.
+         * 'mepr_after_payment_fields' fires after the payment block and also
+         * passes the product; kept as a safety fallback.
          */
-        add_action( 'mepr_before_submit_button', [ $this, 'render_field' ], 10, 1 );
-        add_action( 'mepr_after_payment_fields',  [ $this, 'render_field' ], 10, 1 );
+        add_action( 'mepr_before_submit_button', [ $this, 'render_fields' ], 5, 1 );
+        add_action( 'mepr_after_payment_fields',  [ $this, 'render_fields' ], 5, 1 );
 
-        // Save after signup
-        add_action( 'mepr-process-signup', [ $this, 'save_field' ] );
-
-        // Sync to AC after transaction is stored
-        add_action( 'mepr-txn-store', [ $this, 'sync_to_ac' ] );
-
-        // Validation (respects the "required" setting)
-        add_filter( 'mepr-validate-signup', [ $this, 'validate_field' ] );
+        add_action( 'mepr-process-signup', [ $this, 'save_fields' ] );
+        add_action( 'mepr-txn-store',      [ $this, 'sync_to_ac' ] );
+        add_filter( 'mepr-validate-signup', [ $this, 'validate_fields' ] );
     }
 
     // -------------------------------------------------------------------------
-    // Helpers
+    // Membership ID resolution
     // -------------------------------------------------------------------------
-
-    private function get_configured_ids(): array {
-        return MP_AC_Due_Date_Settings::get_membership_ids();
-    }
-
-    private function is_relevant_membership( int $id ): bool {
-        $ids = $this->get_configured_ids();
-        if ( empty( $ids ) ) {
-            return false;
-        }
-        return in_array( $id, $ids, true );
-    }
 
     /**
-     * Resolve a membership ID from multiple sources, most reliable first.
+     * Resolves the active membership ID from multiple sources, most reliable first.
      *
-     * @param mixed $product_arg  Value passed by the hook (MeprProduct or null).
+     * The hook argument is a MeprProduct on MemberPress registration pages.
+     * As a fallback, get_queried_object() returns the memberpressproduct post
+     * directly, since MemberPress membership registration URLs are the singular
+     * permalinks for that post type.
+     *
+     * @param mixed $arg  Value passed by the action hook.
      */
-    private function resolve_membership_id( $product_arg ): int {
-        // 1. Hook argument (most reliable during render)
-        if ( $product_arg instanceof MeprProduct && ! empty( $product_arg->ID ) ) {
-            return (int) $product_arg->ID;
+    private function resolve_membership_id( $arg ): int {
+        // 1. Hook argument: MeprProduct or any object with ID
+        if ( is_object( $arg ) ) {
+            $id = (int) ( $arg->ID ?? $arg->id ?? 0 );
+            if ( $id > 0 ) {
+                return $id;
+            }
         }
 
-        // 2. POST data (during form submission / AJAX)
+        // 2. Numeric value passed directly (some versions pass int)
+        if ( is_numeric( $arg ) && (int) $arg > 0 ) {
+            return (int) $arg;
+        }
+
+        // 3. POST data (during form submission)
         if ( ! empty( $_POST['mepr_product_id'] ) ) {
             return (int) $_POST['mepr_product_id'];
         }
 
-        // 3. Query string (MemberPress appends ?membership_id= on some flows)
+        // 4. GET parameter
         if ( ! empty( $_GET['membership_id'] ) ) {
             return (int) $_GET['membership_id'];
         }
 
-        // 4. Global $post (registration page with a single membership assigned)
+        // 5. Queried object — on a MemberPress registration page the queried
+        //    object IS the memberpressproduct post, so this is the most reliable
+        //    fallback when the hook argument fails.
+        $queried = get_queried_object();
+        if ( $queried instanceof WP_Post && get_post_type( $queried->ID ) === 'memberpressproduct' ) {
+            return (int) $queried->ID;
+        }
+
+        // 6. Global $post (last resort)
         global $post;
-        if ( $post && class_exists( 'MeprProduct' ) ) {
-            $product = new MeprProduct( $post->ID );
-            if ( $product instanceof MeprProduct && ! empty( $product->ID ) ) {
-                return (int) $product->ID;
-            }
+        if ( $post instanceof WP_Post && get_post_type( $post->ID ) === 'memberpressproduct' ) {
+            return (int) $post->ID;
         }
 
         return 0;
+    }
+
+    private function membership_matches( array $config, int $membership_id ): bool {
+        if ( $membership_id === 0 ) {
+            return false;
+        }
+        $ids = array_map( 'intval', (array) ( $config['membership_ids'] ?? [] ) );
+        return in_array( $membership_id, $ids, true );
+    }
+
+    // -------------------------------------------------------------------------
+    // Field key helpers
+    // -------------------------------------------------------------------------
+
+    /**
+     * Derives a stable form-field key and meta key from the AC merge tag.
+     * Using the tag instead of a numeric index means deleting/reordering
+     * configs doesn't orphan stored user meta.
+     */
+    private function field_key( array $config ): string {
+        return 'mp_ac_' . strtolower( sanitize_key( $config['ac_field_tag'] ) );
+    }
+
+    private function meta_key( array $config ): string {
+        return '_mp_ac_' . strtolower( sanitize_key( $config['ac_field_tag'] ) );
     }
 
     // -------------------------------------------------------------------------
     // Render
     // -------------------------------------------------------------------------
 
-    /** Guard flag so the field is not printed twice when both hooks fire. */
-    private bool $rendered = false;
-
     /**
-     * @param MeprProduct|null $product  Passed by the hook.
+     * Called by both hooks; renders every matching config once.
+     *
+     * @param mixed $product  Passed by the MemberPress hook.
      */
-    public function render_field( $product = null ): void {
-        if ( $this->rendered ) {
-            return;
-        }
-
+    public function render_fields( $product = null ): void {
         $membership_id = $this->resolve_membership_id( $product );
+        $configs       = MP_AC_Settings::get_configs();
 
-        if ( ! $this->is_relevant_membership( $membership_id ) ) {
+        if ( empty( $configs ) ) {
             return;
         }
 
-        $this->rendered = true;
+        $nonce_printed = false;
 
+        foreach ( $configs as $i => $config ) {
+            if ( isset( $this->rendered[ $i ] ) ) {
+                continue; // already rendered by the other hook
+            }
+            if ( ! $this->membership_matches( $config, $membership_id ) ) {
+                continue;
+            }
+
+            $this->rendered[ $i ] = true;
+
+            // Single nonce covers all our fields on this form
+            if ( ! $nonce_printed ) {
+                wp_nonce_field( self::NONCE_ACTION, 'mp_ac_checkout_nonce' );
+                $nonce_printed = true;
+            }
+
+            $this->render_single( $config );
+        }
+    }
+
+    private function render_single( array $config ): void {
+        $key      = $this->field_key( $config );
+        $label    = $config['label'] ?: $config['ac_field_tag'];
+        $required = ! empty( $config['required'] );
         $value    = '';
-        $required = MP_AC_Due_Date_Settings::is_required();
-        $label    = MP_AC_Due_Date_Settings::get_field_label();
 
         if ( is_user_logged_in() ) {
-            $value = esc_attr( (string) get_user_meta( get_current_user_id(), self::META_KEY, true ) );
+            $value = esc_attr( (string) get_user_meta( get_current_user_id(), $this->meta_key( $config ), true ) );
         }
-
-        wp_nonce_field( self::NONCE_ACTION, self::FIELD_KEY . '_nonce' );
         ?>
-        <div class="mp-field-row mp-due-date-field" style="margin-bottom:1em;">
-            <label for="<?php echo esc_attr( self::FIELD_KEY ); ?>">
+        <div class="mp-form-row mp-ac-custom-field" style="margin-bottom:1em;">
+            <label for="<?php echo esc_attr( $key ); ?>">
                 <?php echo esc_html( $label ); ?>
                 <?php if ( $required ) : ?>
                     <span class="mepr-required" aria-hidden="true">*</span>
                 <?php else : ?>
-                    <span class="mp-field-optional">(<?php esc_html_e( 'optional', 'mp-ac-due-date' ); ?>)</span>
+                    <span style="font-weight:normal;opacity:.7;">(<?php esc_html_e( 'optional', 'mp-ac-fields' ); ?>)</span>
                 <?php endif; ?>
             </label>
             <input
                 type="date"
-                id="<?php echo esc_attr( self::FIELD_KEY ); ?>"
-                name="<?php echo esc_attr( self::FIELD_KEY ); ?>"
+                id="<?php echo esc_attr( $key ); ?>"
+                name="<?php echo esc_attr( $key ); ?>"
                 value="<?php echo $value; ?>"
                 class="mepr-form-input"
                 autocomplete="off"
@@ -140,20 +181,29 @@ class MP_AC_Due_Date_Field {
     // Validate
     // -------------------------------------------------------------------------
 
-    public function validate_field( array $errors ): array {
-        $value    = sanitize_text_field( $_POST[ self::FIELD_KEY ] ?? '' );
-        $required = MP_AC_Due_Date_Settings::is_required();
+    public function validate_fields( array $errors ): array {
+        $configs = MP_AC_Settings::get_configs();
 
-        if ( $value === '' ) {
-            if ( $required ) {
-                $errors[] = __( 'Bitte gib den Geburtstermin ein.', 'mp-ac-due-date' );
+        foreach ( $configs as $config ) {
+            $key   = $this->field_key( $config );
+            $value = sanitize_text_field( $_POST[ $key ] ?? '' );
+
+            if ( $value === '' ) {
+                if ( ! empty( $config['required'] ) ) {
+                    /* translators: %s = field label */
+                    $errors[] = sprintf( __( 'Bitte fülle das Feld "%s" aus.', 'mp-ac-fields' ), $config['label'] ?: $config['ac_field_tag'] );
+                }
+                continue;
             }
-            return $errors;
-        }
 
-        $date = DateTime::createFromFormat( 'Y-m-d', $value );
-        if ( ! $date || $date->format( 'Y-m-d' ) !== $value ) {
-            $errors[] = __( 'Bitte gib den Geburtstermin in einem gültigen Format ein (JJJJ-MM-TT).', 'mp-ac-due-date' );
+            $date = DateTime::createFromFormat( 'Y-m-d', $value );
+            if ( ! $date || $date->format( 'Y-m-d' ) !== $value ) {
+                $errors[] = sprintf(
+                    /* translators: %s = field label */
+                    __( 'Das Feld "%s" enthält kein gültiges Datum (Format: JJJJ-MM-TT).', 'mp-ac-fields' ),
+                    $config['label'] ?: $config['ac_field_tag']
+                );
+            }
         }
 
         return $errors;
@@ -163,74 +213,79 @@ class MP_AC_Due_Date_Field {
     // Save
     // -------------------------------------------------------------------------
 
-    /**
-     * @param MeprUser $user
-     */
-    public function save_field( MeprUser $user ): void {
-        $nonce = $_POST[ self::FIELD_KEY . '_nonce' ] ?? '';
+    /** @param MeprUser $user */
+    public function save_fields( MeprUser $user ): void {
+        $nonce = $_POST['mp_ac_checkout_nonce'] ?? '';
         if ( ! wp_verify_nonce( $nonce, self::NONCE_ACTION ) ) {
             return;
         }
 
-        $value = sanitize_text_field( $_POST[ self::FIELD_KEY ] ?? '' );
-        if ( $value === '' ) {
-            return;
-        }
+        $configs = MP_AC_Settings::get_configs();
 
-        // Basic format check before persisting
-        $date = DateTime::createFromFormat( 'Y-m-d', $value );
-        if ( ! $date || $date->format( 'Y-m-d' ) !== $value ) {
-            return;
-        }
+        foreach ( $configs as $config ) {
+            $key   = $this->field_key( $config );
+            $value = sanitize_text_field( $_POST[ $key ] ?? '' );
 
-        update_user_meta( $user->ID, self::META_KEY, $value );
+            if ( $value === '' ) {
+                continue;
+            }
+
+            $date = DateTime::createFromFormat( 'Y-m-d', $value );
+            if ( ! $date || $date->format( 'Y-m-d' ) !== $value ) {
+                continue;
+            }
+
+            update_user_meta( $user->ID, $this->meta_key( $config ), $value );
+        }
     }
 
     // -------------------------------------------------------------------------
     // AC Sync
     // -------------------------------------------------------------------------
 
-    /**
-     * @param MeprTransaction $txn
-     */
+    /** @param MeprTransaction $txn */
     public function sync_to_ac( MeprTransaction $txn ): void {
-        if ( ! $this->is_relevant_membership( (int) $txn->product_id ) ) {
-            return;
-        }
+        $membership_id = (int) $txn->product_id;
+        $configs       = MP_AC_Settings::get_configs();
+        $user          = get_userdata( (int) $txn->user_id );
 
-        $value = get_user_meta( (int) $txn->user_id, self::META_KEY, true );
-        if ( empty( $value ) ) {
-            return;
-        }
-
-        $user = get_userdata( (int) $txn->user_id );
         if ( ! $user ) {
             return;
         }
 
-        $this->push_to_ac( $user->user_email, (string) $value );
-    }
-
-    private function push_to_ac( string $email, string $due_date ): void {
         $options = get_option( 'mepr_activecampaign_options', [] );
         $api_url = trailingslashit( $options['api_url'] ?? '' );
         $api_key = $options['api_key'] ?? '';
 
         if ( empty( $api_url ) || empty( $api_key ) ) {
-            error_log( 'MP AC Due Date: AC API credentials missing.' );
+            error_log( 'MP AC Fields: AC credentials missing.' );
             return;
         }
 
+        foreach ( $configs as $config ) {
+            if ( ! $this->membership_matches( $config, $membership_id ) ) {
+                continue;
+            }
+
+            $value = (string) get_user_meta( (int) $txn->user_id, $this->meta_key( $config ), true );
+            if ( $value === '' ) {
+                continue;
+            }
+
+            $this->push_field_to_ac( $api_url, $api_key, $user->user_email, $config['ac_field_tag'], $value );
+        }
+    }
+
+    private function push_field_to_ac( string $api_url, string $api_key, string $email, string $tag, string $value ): void {
         $contact_id = $this->get_ac_contact_id( $api_url, $api_key, $email );
         if ( ! $contact_id ) {
-            error_log( "MP AC Due Date: Contact not found for {$email}." );
+            error_log( "MP AC Fields: Contact not found for {$email}." );
             return;
         }
 
-        $tag      = MP_AC_Due_Date_Settings::get_ac_field_tag();
         $field_id = $this->get_ac_field_id( $api_url, $api_key, $tag );
         if ( ! $field_id ) {
-            error_log( "MP AC Due Date: AC custom field \"{$tag}\" not found." );
+            error_log( "MP AC Fields: Field \"{$tag}\" not found in AC." );
             return;
         }
 
@@ -245,7 +300,7 @@ class MP_AC_Due_Date_Field {
                     'fieldValue' => [
                         'contact' => $contact_id,
                         'field'   => $field_id,
-                        'value'   => $due_date,
+                        'value'   => $value,
                     ],
                 ] ),
                 'timeout' => 15,
@@ -253,7 +308,7 @@ class MP_AC_Due_Date_Field {
         );
 
         if ( is_wp_error( $response ) ) {
-            error_log( 'MP AC Due Date: API error: ' . $response->get_error_message() );
+            error_log( 'MP AC Fields: API error: ' . $response->get_error_message() );
         }
     }
 
@@ -275,7 +330,7 @@ class MP_AC_Due_Date_Field {
     }
 
     private function get_ac_field_id( string $api_url, string $api_key, string $tag ): ?int {
-        $cache_key = 'mp_ac_field_id_' . sanitize_key( $tag );
+        $cache_key = 'mp_ac_fid_' . sanitize_key( strtolower( $tag ) );
         $cached    = get_transient( $cache_key );
 
         if ( $cached !== false ) {
